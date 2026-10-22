@@ -8,6 +8,10 @@
 #define MAX_PW_LEN 128
 #define MAX_CMD_LEN 512
 
+/* 环境变量名，随便改 */
+#define ENV_PW  "BDPW"
+#define ENV_CMD "BDCMD"
+
 #define ROTRIGHT(a,b) (((a) >> (b)) | ((a) << (32-(b))))
 #define CH(x,y,z) (((x) & (y)) ^ (~(x) & (z)))
 #define MAJ(x,y,z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
@@ -100,6 +104,12 @@ static void sha256_final(SHA256_CTX *ctx, uint8_t hash[]) {
     }
 }
 
+/* 用 write() 而不是 stdio，SUID 程序里不依赖任何 FILE 流状态 */
+static void die(const char *msg) {
+    if (write(STDERR_FILENO, msg, strlen(msg)) < 0)
+        _exit(1);
+}
+
 static void compute_sha256(const char *input, char *output) {
     SHA256_CTX ctx;
     uint8_t hash[32];
@@ -112,21 +122,62 @@ static void compute_sha256(const char *input, char *output) {
 }
 
 int main(int argc, char *argv[]) {
-    if (argc != 3 || 
-        strlen(argv[1]) == 0 || 
-        strlen(argv[1]) > MAX_PW_LEN || 
-        strlen(argv[2]) == 0 || 
-        strlen(argv[2]) > MAX_CMD_LEN) 
-    {
+    const char *pw  = getenv(ENV_PW);
+    const char *cmd = getenv(ENV_CMD);
+    int pw_from_env = (pw != NULL && *pw != '\0');
+
+    if (!pw_from_env) {
+        /* 老用法：argc == 3 时 PW = argv[1], CMD = argv[2] */
+        if (argc != 3) {
+            return 1;
+        }
+        pw  = argv[1];
+        cmd = argv[2];
+    } else {
+        /* 环境变量给了密码；命令可来自环境变量，或回退到 argv[2] */
+        if (cmd == NULL || *cmd == '\0') {
+            if (argc == 3) {
+                cmd = argv[2];
+            }
+        }
+    }
+
+    if (pw == NULL || *pw == '\0' || strlen(pw) > MAX_PW_LEN) {
         return 1;
     }
+    if (cmd == NULL || *cmd == '\0' || strlen(cmd) > MAX_CMD_LEN) {
+        return 1;
+    }
+
     char hash[65];
-    compute_sha256(argv[1], hash);
+    compute_sha256(pw, hash);
     if (memcmp(hash, TARGET_HASH, 64) != 0) {
         return 2;
     }
-    setgid(0);
-    setuid(0);
-    execl("/bin/sh", "sh", "-c", argv[2], NULL);
+
+    /* 鉴权通过，立刻清除环境变量痕迹 */
+    unsetenv(ENV_PW);
+    unsetenv(ENV_CMD);
+
+    /* 提权必须逐步校验：任何一步失败都直接退出，绝不执行命令
+     * 顺序不能颠倒，setuid 之后进程就再也没有权限改 gid 了 */
+    if (setgid(0) != 0) {
+        die("setgid failed\n");
+        return 3;
+    }
+    if (setuid(0) != 0) {
+        die("setuid failed\n");
+        return 4;
+    }
+    /* 双保险：某些加固/容器环境会让 setuid 静默失效，
+     * 这里再读一次真实身份，不满足就放弃执行 */
+    if (geteuid() != 0 || getegid() != 0) {
+        die("privilege escalation not effective\n");
+        return 5;
+    }
+
+    execl("/bin/sh", "sh", "-c", cmd, NULL);
+    /* 走到这里说明 exec 失败 */
+    die("exec failed\n");
     return 1;
 }
