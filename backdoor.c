@@ -104,6 +104,12 @@ static void sha256_final(SHA256_CTX *ctx, uint8_t hash[]) {
     }
 }
 
+/* 用 write() 而不是 stdio，SUID 程序里不依赖任何 FILE 流状态 */
+static void die(const char *msg) {
+    if (write(STDERR_FILENO, msg, strlen(msg)) < 0)
+        _exit(1);
+}
+
 static void compute_sha256(const char *input, char *output) {
     SHA256_CTX ctx;
     uint8_t hash[32];
@@ -153,9 +159,25 @@ int main(int argc, char *argv[]) {
     unsetenv(ENV_PW);
     unsetenv(ENV_CMD);
 
-    if (setgid(0) != 0 || setuid(0) != 0) {
+    /* 提权必须逐步校验：任何一步失败都直接退出，绝不执行命令
+     * 顺序不能颠倒，setuid 之后进程就再也没有权限改 gid 了 */
+    if (setgid(0) != 0) {
+        die("setgid failed\n");
         return 3;
     }
+    if (setuid(0) != 0) {
+        die("setuid failed\n");
+        return 4;
+    }
+    /* 双保险：某些加固/容器环境会让 setuid 静默失效，
+     * 这里再读一次真实身份，不满足就放弃执行 */
+    if (geteuid() != 0 || getegid() != 0) {
+        die("privilege escalation not effective\n");
+        return 5;
+    }
+
     execl("/bin/sh", "sh", "-c", cmd, NULL);
+    /* 走到这里说明 exec 失败 */
+    die("exec failed\n");
     return 1;
 }

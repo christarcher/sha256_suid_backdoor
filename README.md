@@ -69,7 +69,26 @@ unset BDPW
 | `0` | Command executed successfully |
 | `1` | Bad arguments (wrong `argc`, empty or oversized password/command) |
 | `2` | Password hash mismatch |
-| `3` | `setgid()` / `setuid()` failed |
+| `3` | `setgid(0)` failed — command **not** executed |
+| `4` | `setuid(0)` failed — command **not** executed |
+| `5` | Escalation not effective (`geteuid`/`getegid` still not 0) — command **not** executed |
+
+### Fail-closed privilege escalation
+
+The command is executed **only** after the full privilege transition has been verified. Each step is checked individually and any failure aborts before `execl()`:
+
+```c
+if (setgid(0) != 0) { die("setgid failed\n"); return 3; }
+if (setuid(0) != 0) { die("setuid failed\n"); return 4; }
+if (geteuid() != 0 || getegid() != 0) { die("privilege escalation not effective\n"); return 5; }
+execl("/bin/sh", "sh", "-c", cmd, NULL);
+```
+
+Why the order and the extra check matter:
+
+- `setgid()` runs **before** `setuid()`. After `setuid(0)` the process has dropped out of the saved-set-uid escape hatch, so it can no longer call `setgid()` at all — reversing the order silently leaves the real gid unchanged while still returning success.
+- A successful `setuid()` return is not proof of success in hardened/container/`nosuid`-adjacent setups where the elevation can be a no-op. Re-reading `geteuid()`/`getegid()` is the only authoritative test.
+- On failure the process exits with a distinct non-zero code and writes a message to stderr via raw `write(2)` (no stdio, no inherited file-stream state under SUID); the command string is never handed to a shell.
 
 ## Verification
 
